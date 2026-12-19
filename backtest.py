@@ -1,6 +1,8 @@
 import os
+import io
 import math
 import warnings
+import urllib.request
 from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
@@ -35,7 +37,6 @@ CONFIG = {
     "NIFTY500_CSV": "nifty500.csv",    # Local CSV (optional)
 }
 
-# Fallback liquid NSE stocks agar nifty500.csv na ho aur NSE URL block ho jaye
 FALLBACK_TICKERS = [
     "TRENT.NS", "BEL.NS", "HAL.NS", "MAZDOCK.NS", "COCHINSHIP.NS",
     "RVNL.NS", "IRFC.NS", "PFC.NS", "RECLTD.NS", "TATAPOWER.NS",
@@ -49,25 +50,29 @@ FALLBACK_TICKERS = [
 
 
 # ==========================================
-# 2. DATA LOADER
+# 2. DATA LOADER (With 10s Timeout)
 # ==========================================
 def get_nifty500_tickers():
     if os.path.exists(CONFIG["NIFTY500_CSV"]):
+        print("📂 Loading local nifty500.csv...", flush=True)
         df = pd.read_csv(CONFIG["NIFTY500_CSV"])
         col = "Symbol" if "Symbol" in df.columns else df.columns[0]
         return [f"{str(s).strip()}.NS" for s in df[col].dropna().unique()]
 
     try:
+        print("🌐 Trying NSE Nifty 500 CSV (10s timeout)...", flush=True)
         url = "https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv"
-        df = pd.read_csv(url)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            df = pd.read_csv(io.BytesIO(resp.read()))
         return [f"{str(s).strip()}.NS" for s in df["Symbol"].dropna().unique()]
-    except Exception:
-        print("⚠️ Nifty 500 CSV fetch nahi hua (NSE block). Fallback 40 stocks par run ho raha hai.")
+    except Exception as e:
+        print(f"⚠️ NSE CSV fetch failed ({e}). Using 40 fallback stocks.", flush=True)
         return FALLBACK_TICKERS
 
 
 def download_data(tickers, start_date, end_date):
-    print(f"📥 Downloading EOD data for {len(tickers)} stocks + Nifty 50...")
+    print(f"📥 Downloading EOD data for {len(tickers)} stocks + Nifty 50...", flush=True)
     nifty = yf.download("^NSEI", start=start_date, end=end_date, progress=False, auto_adjust=True)
     if isinstance(nifty.columns, pd.MultiIndex):
         nifty.columns = nifty.columns.get_level_values(0)
@@ -86,24 +91,18 @@ def download_data(tickers, start_date, end_date):
             if len(df) < 100:
                 continue
 
-            # Indicators
             df["EMA9"] = df["Close"].ewm(span=9, adjust=False).mean()
             df["EMA21"] = df["Close"].ewm(span=21, adjust=False).mean()
             df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
 
-            # 20-day ADR (%)
             df["DailyRangePct"] = ((df["High"] - df["Low"]) / df["Close"]) * 100.0
             df["ADR20"] = df["DailyRangePct"].rolling(20).mean()
 
-            # Liquidity & Volume
             df["Turnover"] = df["Close"] * df["Volume"]
             df["AvgTurnover20"] = df["Turnover"].rolling(20).mean()
             df["AvgVol20"] = df["Volume"].rolling(20).mean()
-
-            # 3-Month Momentum (Leader Filter)
             df["Ret63"] = (df["Close"] / df["Close"].shift(63) - 1.0) * 100.0
 
-            # Tightness / Inside Day check (Previous day)
             df["PrevHigh"] = df["High"].shift(1)
             df["PrevLow"] = df["Low"].shift(1)
             df["PrevClose"] = df["Close"].shift(1)
@@ -117,7 +116,7 @@ def download_data(tickers, start_date, end_date):
         except Exception:
             continue
 
-    print(f"✅ Loaded {len(stock_data)} valid stocks.")
+    print(f"✅ Loaded {len(stock_data)} valid stocks.", flush=True)
     return nifty, stock_data
 
 
@@ -127,14 +126,13 @@ def download_data(tickers, start_date, end_date):
 def run_backtest(nifty, stock_data):
     all_dates = sorted(nifty.index)
     cash = CONFIG["INITIAL_CAPITAL"]
-    positions = {}  # ticker -> dict
+    positions = {}
     trades = []
     equity_curve = []
 
     for date in all_dates:
         market_ok = bool(nifty.loc[date, "MARKET_OK"]) if date in nifty.index else False
 
-        # --- A. MANAGE OPEN POSITIONS (EXITS FIRST) ---
         closed_tickers = []
         for t, pos in positions.items():
             df = stock_data[t]
@@ -145,11 +143,9 @@ def run_backtest(nifty, stock_data):
             o, h, l, c = row["Open"], row["High"], row["Low"], row["Close"]
             ema9, ema21 = row["EMA9"], row["EMA21"]
 
-            # 1. Hard Stop-Loss Check (WITH OVERNIGHT GAP-DOWN SLIPPAGE)
             if o <= pos["sl"]:
                 exit_price = o * (1 - CONFIG["SLIPPAGE_AND_COSTS"])
-                proceeds = pos["qty"] * exit_price
-                cash += proceeds
+                cash += pos["qty"] * exit_price
                 pnl = (exit_price - pos["entry"]) * pos["qty"]
                 r_mult = (exit_price - pos["entry"]) / pos["risk_per_share"]
                 trades.append({
@@ -163,8 +159,7 @@ def run_backtest(nifty, stock_data):
 
             elif l <= pos["sl"]:
                 exit_price = pos["sl"] * (1 - CONFIG["SLIPPAGE_AND_COSTS"])
-                proceeds = pos["qty"] * exit_price
-                cash += proceeds
+                cash += pos["qty"] * exit_price
                 pnl = (exit_price - pos["entry"]) * pos["qty"]
                 r_mult = (exit_price - pos["entry"]) / pos["risk_per_share"]
                 trades.append({
@@ -176,7 +171,6 @@ def run_backtest(nifty, stock_data):
                 closed_tickers.append(t)
                 continue
 
-            # 2. Partial Profit Booking at 3R (Selling into Strength)
             target_3r = pos["entry"] + (CONFIG["PARTIAL_BOOK_R"] * pos["risk_per_share"])
             if (not pos["partial_done"]) and (h >= target_3r) and (pos["qty"] >= 4):
                 book_qty = max(1, int(pos["qty"] * CONFIG["PARTIAL_BOOK_QTY"]))
@@ -191,9 +185,8 @@ def run_backtest(nifty, stock_data):
                 })
                 pos["qty"] -= book_qty
                 pos["partial_done"] = True
-                pos["sl"] = max(pos["sl"], pos["entry"])  # Move SL to Breakeven
+                pos["sl"] = max(pos["sl"], pos["entry"])
 
-            # 3. Trailing Exit: Close below 9 EMA (or 21 EMA if 5R+ winner)
             current_r = (c - pos["entry"]) / pos["risk_per_share"]
             trail_ema = ema21 if current_r >= CONFIG["BIG_WINNER_R"] else ema9
             trail_label = "EMA21_Trail" if current_r >= CONFIG["BIG_WINNER_R"] else "EMA9_Trail"
@@ -214,7 +207,6 @@ def run_backtest(nifty, stock_data):
         for t in closed_tickers:
             del positions[t]
 
-        # --- B. CALCULATE CURRENT EQUITY ---
         open_val = 0.0
         for t, pos in positions.items():
             df = stock_data[t]
@@ -224,7 +216,6 @@ def run_backtest(nifty, stock_data):
         equity = cash + open_val
         equity_curve.append({"Date": date, "Equity": equity})
 
-        # --- C. SCAN FOR NEW ENTRIES ---
         if not market_ok or len(positions) >= CONFIG["MAX_OPEN_POSITIONS"]:
             continue
 
@@ -237,7 +228,6 @@ def run_backtest(nifty, stock_data):
             if pd.isna(row["Ret63"]) or pd.isna(row["ADR20"]) or pd.isna(row["EMA50"]):
                 continue
 
-            # 1. Liquidity, Volatility & Trend Alignment
             if row["ADR20"] < CONFIG["MIN_ADR_PCT"]:
                 continue
             if row["AvgTurnover20"] < CONFIG["MIN_TURNOVER_INR"]:
@@ -247,7 +237,6 @@ def run_backtest(nifty, stock_data):
             if not (row["PrevClose"] > row["EMA9"] > row["EMA21"] > row["EMA50"]):
                 continue
 
-            # 2. Tight Base / Inside Day Yesterday + Breakout Today
             if not (row["IsInsidePrev"] or row["IsTightPrev"]):
                 continue
             if row["High"] <= row["PrevHigh"]:
@@ -255,7 +244,6 @@ def run_backtest(nifty, stock_data):
             if row["Volume"] < 1.2 * row["AvgVol20"]:
                 continue
 
-            # 3. Entry Price & Tight Stop-Loss Width Check
             entry_price = max(row["Open"], row["PrevHigh"]) * (1 + CONFIG["SLIPPAGE_AND_COSTS"])
             sl_price = row["Low"]
             if sl_price >= entry_price:
@@ -267,7 +255,6 @@ def run_backtest(nifty, stock_data):
 
             candidates.append((row["Ret63"], t, entry_price, sl_price))
 
-        # Rank by strongest 3M momentum (Leader priority)
         candidates.sort(reverse=True, key=lambda x: x[0])
 
         for _, t, entry_price, sl_price in candidates:
@@ -285,8 +272,7 @@ def run_backtest(nifty, stock_data):
             if qty <= 0:
                 continue
 
-            cost = qty * entry_price
-            cash -= cost
+            cash -= qty * entry_price
             positions[t] = {
                 "entry_date": date,
                 "entry": entry_price,
@@ -350,8 +336,8 @@ def generate_report(trades_df, eq_df):
         f.write(report)
     trades_df.to_csv("reports/martin_luk_trades.csv", index=False)
 
-    print(report)
-    print("💾 Saved: reports/martin_luk_backtest_report.md & reports/martin_luk_trades.csv")
+    print(report, flush=True)
+    print("💾 Saved: reports/martin_luk_backtest_report.md & reports/martin_luk_trades.csv", flush=True)
 
 
 if __name__ == "__main__":
@@ -361,51 +347,6 @@ if __name__ == "__main__":
     nifty, stock_data = download_data(tickers, start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
     trades_df, eq_df = run_backtest(nifty, stock_data)
     generate_report(trades_df, eq_df)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
