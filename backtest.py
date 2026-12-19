@@ -10,7 +10,7 @@ import yfinance as yf
 warnings.filterwarnings("ignore")
 
 # ==========================================
-# 1. CONFIGURATION (Martin Luk NSE v2 - Zero Look-Ahead)
+# 1. CONFIGURATION (Martin Luk Pullback v3 - Zero Look-Ahead)
 # ==========================================
 CONFIG = {
     "INITIAL_CAPITAL": 100000.0,       # ₹1,00,000 starting capital
@@ -19,17 +19,16 @@ CONFIG = {
     "MAX_OPEN_POSITIONS": 5,           # Max concurrent trades
     "SLIPPAGE_AND_COSTS": 0.0015,      # 0.15% per side (STT + brokerage + slippage)
 
-    # Stock & Setup Filters
+    # Stock & Pullback Filters
     "MIN_ADR_PCT": 4.0,                # Average Daily Range >= 4%
     "MIN_TURNOVER_INR": 15_00_00_000,  # Min ₹15 Cr daily avg turnover
     "MIN_3M_RETURN_PCT": 20.0,         # Leader filter: 3M return >= 20%
-    "MAX_SL_WIDTH_PCT": 4.0,           # Max 4% stop-loss width
-    "MIN_SL_WIDTH_PCT": 1.0,           # Min 1% stop-loss width
+    "MAX_SL_WIDTH_PCT": 4.5,           # Max 4.5% stop-loss width
+    "MIN_SL_WIDTH_PCT": 1.0,           # Min 1.0% stop-loss width
 
     # Exit Rules
     "PARTIAL_BOOK_R": 3.0,             # 3R profit par partial booking
     "PARTIAL_BOOK_QTY": 0.25,          # 25% quantity book into strength
-    "BIG_WINNER_R": 5.0,               # 5R+ par 9 EMA se 21 EMA trail par shift
 
     # Backtest Window
     "YEARS": 3,
@@ -99,17 +98,7 @@ def download_data(tickers, start_date, end_date):
 
             df["Turnover"] = df["Close"] * df["Volume"]
             df["AvgTurnover20"] = df["Turnover"].rolling(20).mean()
-            df["AvgVol20"] = df["Volume"].rolling(20).mean()
             df["Ret63"] = (df["Close"] / df["Close"].shift(63) - 1.0) * 100.0
-
-            df["PrevHigh"] = df["High"].shift(1)
-            df["PrevLow"] = df["Low"].shift(1)
-            df["PrevClose"] = df["Close"].shift(1)
-            df["Prev2High"] = df["High"].shift(2)
-            df["Prev2Low"] = df["Low"].shift(2)
-
-            df["IsInsidePrev"] = (df["PrevHigh"] <= df["Prev2High"]) & (df["PrevLow"] >= df["Prev2Low"])
-            df["IsTightPrev"] = (((df["PrevHigh"] - df["PrevLow"]) / df["PrevClose"]) * 100.0) <= (0.75 * df["ADR20"].shift(1))
 
             stock_data[t] = df
         except Exception:
@@ -120,7 +109,7 @@ def download_data(tickers, start_date, end_date):
 
 
 # ==========================================
-# 3. BACKTEST ENGINE (Zero Look-Ahead EOD Close Entry)
+# 3. BACKTEST ENGINE (Pullback EOD Close Entry + 21 EMA Trail)
 # ==========================================
 def run_backtest(nifty, stock_data):
     all_dates = sorted(nifty.index)
@@ -141,7 +130,7 @@ def run_backtest(nifty, stock_data):
 
             row = df.loc[date]
             o, h, l, c = row["Open"], row["High"], row["Low"], row["Close"]
-            ema9, ema21 = row["EMA9"], row["EMA21"]
+            ema21 = row["EMA21"]
 
             # 1. Hard SL (with Overnight Gap-Down Slippage)
             if o <= pos["sl"]:
@@ -189,12 +178,8 @@ def run_backtest(nifty, stock_data):
                 pos["partial_done"] = True
                 pos["sl"] = max(pos["sl"], pos["entry"])
 
-            # 3. Trailing Exit (9 EMA / 21 EMA)
-            current_r = (c - pos["entry"]) / pos["risk_per_share"]
-            trail_ema = ema21 if current_r >= CONFIG["BIG_WINNER_R"] else ema9
-            trail_label = "EMA21_Trail" if current_r >= CONFIG["BIG_WINNER_R"] else "EMA9_Trail"
-
-            if c < trail_ema:
+            # 3. Trailing Exit: Daily Close below 21 EMA
+            if c < ema21:
                 exit_price = c * (1 - CONFIG["SLIPPAGE_AND_COSTS"])
                 cash += pos["qty"] * exit_price
                 pnl = (exit_price - pos["entry"]) * pos["qty"]
@@ -203,7 +188,7 @@ def run_backtest(nifty, stock_data):
                     "Ticker": t, "EntryDate": pos["entry_date"], "ExitDate": date,
                     "Entry": round(pos["entry"], 2), "Exit": round(exit_price, 2),
                     "Qty": pos["qty"], "PnL": round(pnl, 2), "R": round(r_mult, 2),
-                    "Reason": trail_label
+                    "Reason": "EMA21_Trail"
                 })
                 closed_tickers.append(t)
 
@@ -220,7 +205,7 @@ def run_backtest(nifty, stock_data):
         equity = cash + open_val
         equity_curve.append({"Date": date, "Equity": equity})
 
-        # --- C. SCAN FOR NEW EOD CLOSE ENTRIES (3:25 PM) ---
+        # --- C. SCAN FOR PULLBACK ENTRIES (3:25 PM EOD) ---
         if not market_ok or len(positions) >= CONFIG["MAX_OPEN_POSITIONS"]:
             continue
 
@@ -233,24 +218,26 @@ def run_backtest(nifty, stock_data):
             if pd.isna(row["Ret63"]) or pd.isna(row["ADR20"]) or pd.isna(row["EMA50"]):
                 continue
 
+            # 1. Leader & Uptrend Filter
             if row["ADR20"] < CONFIG["MIN_ADR_PCT"]:
                 continue
             if row["AvgTurnover20"] < CONFIG["MIN_TURNOVER_INR"]:
                 continue
             if row["Ret63"] < CONFIG["MIN_3M_RETURN_PCT"]:
                 continue
-            if not (row["Close"] > row["EMA9"] > row["EMA21"] > row["EMA50"]):
+            if not (row["EMA9"] > row["EMA21"] > row["EMA50"]):
                 continue
 
-            if not (row["IsInsidePrev"] or row["IsTightPrev"]):
-                continue
-            # Confirmed breakout close above PrevHigh with volume
-            if row["Close"] <= row["PrevHigh"]:
-                continue
-            if row["Volume"] < 1.2 * row["AvgVol20"]:
+            # 2. Pullback to 9 EMA or 21 EMA + Support Reclaim
+            touched_ema = (row["Low"] <= row["EMA9"] * 1.01) or (row["Low"] <= row["EMA21"] * 1.01)
+            reclaimed = (row["Close"] > row["EMA9"]) and (row["Close"] > row["Open"])
+            day_range = row["High"] - row["Low"]
+            strong_close = (day_range > 0) and ((row["Close"] - row["Low"]) / day_range >= 0.5)
+
+            if not (touched_ema and reclaimed and strong_close):
                 continue
 
-            # Zero Look-Ahead: Enter at Close (3:25 PM), SL at today's known Low
+            # 3. Zero Look-Ahead Entry at Close, SL at Day Low
             entry_price = row["Close"] * (1 + CONFIG["SLIPPAGE_AND_COSTS"])
             sl_price = row["Low"]
             if sl_price >= entry_price:
@@ -321,7 +308,7 @@ def generate_report(trades_df, eq_df):
     else:
         win_rate = avg_r = profit_factor = gap_sl_count = 0
 
-    report = f"""# Martin Luk Daily EOD Backtest Report (v2 - Zero Look-Ahead)
+    report = f"""# Martin Luk Pullback Backtest Report (v3 - Zero Look-Ahead)
 **Run Date:** {datetime.now().strftime("%Y-%m-%d %H:%M IST")}
 
 ## Performance Summary
@@ -354,63 +341,6 @@ if __name__ == "__main__":
     nifty, stock_data = download_data(tickers, start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"))
     trades_df, eq_df = run_backtest(nifty, stock_data)
     generate_report(trades_df, eq_df)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
